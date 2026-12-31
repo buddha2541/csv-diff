@@ -1,157 +1,219 @@
 diff --git a/README.md b/README.md
-index 61c9acf..23e6e77 100644
+index 61c9acf..1f8cdb4 100644
 --- a/README.md
 +++ b/README.md
-@@ -101,6 +101,20 @@ You can use the `--json` option to get a machine-readable difference:
-         "columns_removed": []
-     }
+@@ -50,6 +50,7 @@ Consider two CSV files:
+       age: 2
  
-+### CSV output
+ The `--key=id` option means that the `id` column should be treated as the unique key, to identify which records have changed.
++Use `--key-case-insensitive` with `--key` when key values should match without regard to case.
+ 
+ The tool will automatically detect if your files are comma- or tab-separated. You can over-ride this automatic detection and force the tool to use a specific format using `--format=tsv` or `--format=csv`.
+ 
+@@ -134,6 +135,15 @@ You can also import the Python library into your own code like so:
+         load_csv(open("two.csv"), key="id")
+     )
+ 
++For custom key normalization, pass a `key_fn` callback that receives each row:
 +
-+Use `--csv` to write a normalized, one-field-per-record change log that can be
-+processed with other command-line tools:
-+
-+```bash
-+csv-diff one.csv two.csv --key=id --csv
++```python
++diff = compare(
++    load_csv(open("one.csv"), key_fn=lambda row: row["id"].casefold()),
++    load_csv(open("two.csv"), key_fn=lambda row: row["id"].casefold()),
++)
 +```
 +
-+The output columns are `change`, `key`, `field`, `previous`, and `current`.
-+Added and removed rows produce one record per field. Changed rows produce one
-+record per changed field. The `key` column is populated when `--key` is given.
-+`--csv` and `--json` are mutually exclusive.
-+
- ### Adding templated extras
+ `diff` will now contain the same data structure as the output in the `--json` example above.
  
- You can specify additional keys to be displayed in the human-readable format using the `--extra` option:
+ If the columns in the CSV have changed, those added or removed columns will be ignored when calculating changes made to specific rows.
 diff --git a/csv_diff/__init__.py b/csv_diff/__init__.py
-index 59a2eaf..04eb24b 100644
+index 59a2eaf..b00d64a 100644
 --- a/csv_diff/__init__.py
 +++ b/csv_diff/__init__.py
-@@ -2,6 +2,7 @@ import csv
- from dictdiffer import diff
- import json
+@@ -4,7 +4,7 @@ import json
  import hashlib
-+import io
  
  
- def load_csv(fp, key=None, dialect=None):
-@@ -204,6 +205,23 @@ def human_row(row, prefix=""):
-     return "\n".join(bits)
+-def load_csv(fp, key=None, dialect=None):
++def load_csv(fp, key=None, dialect=None, key_fn=None):
+     if dialect is None and fp.seekable():
+         # Peek at first 1MB to sniff the delimiter and other dialect details
+         peek = fp.read(1024**2)
+@@ -17,7 +17,9 @@ def load_csv(fp, key=None, dialect=None):
+     fp = csv.reader(fp, dialect=(dialect or "excel"))
+     headings = next(fp)
+     rows = [dict(zip(headings, line)) for line in fp]
+-    if key:
++    if key_fn:
++        keyfn = key_fn
++    elif key:
+         keyfn = lambda r: r[key]
+     else:
+         keyfn = lambda r: hashlib.sha1(
+@@ -26,13 +28,15 @@ def load_csv(fp, key=None, dialect=None):
+     return {keyfn(r): r for r in rows}
  
  
-+def csv_text(result, key=None):
-+    """Serialize a comparison as normalized CSV change records."""
-+    output = io.StringIO(newline="")
-+    writer = csv.writer(output)
-+    writer.writerow(["change", "key", "field", "previous", "current"])
-+    for row in result["added"]:
-+        for field, value in row.items():
-+            writer.writerow(["added", row.get(key, "") if key else "", field, "", value])
-+    for row in result["removed"]:
-+        for field, value in row.items():
-+            writer.writerow(["removed", row.get(key, "") if key else "", field, value, ""])
-+    for row in result["changed"]:
-+        for field, values in row["changes"].items():
-+            writer.writerow(["changed", row["key"], field, values[0], values[1]])
-+    return output.getvalue()
-+
-+
- def human_extras(row, extras):
-     bits = []
-     bits.append("  extras:")
+-def load_json(fp, key=None):
++def load_json(fp, key=None, key_fn=None):
+     raw_list = json.load(fp)
+     assert isinstance(raw_list, list)
+     common_keys = set()
+     for item in raw_list:
+         common_keys.update(item.keys())
+-    if key:
++    if key_fn:
++        keyfn = key_fn
++    elif key:
+         keyfn = lambda r: r[key]
+     else:
+         keyfn = lambda r: hashlib.sha1(
+@@ -52,7 +56,7 @@ def _simplify_json_row(r, common_keys):
+     return r
+ 
+ 
+-def compare(previous, current, show_unchanged=False):
++def compare(previous, current, show_unchanged=False, ignore_key_field=None):
+     result = {
+         "added": [],
+         "removed": [],
+@@ -96,8 +100,11 @@ def compare(previous, current, show_unchanged=False):
+                             current_value,
+                         ]
+                         for _, field, (prev_value, current_value) in diffs
++                        if field != ignore_key_field
+                     },
+                 }
++                if not changes["changes"]:
++                    continue
+                 if show_unchanged:
+                     changes["unchanged"] = {
+                         field: value
 diff --git a/csv_diff/cli.py b/csv_diff/cli.py
-index 261ef6d..e413ece 100644
+index 261ef6d..980dff6 100644
 --- a/csv_diff/cli.py
 +++ b/csv_diff/cli.py
-@@ -1,6 +1,6 @@
- import click
- import json as std_json
--from . import load_csv, load_json, compare, human_text
-+from . import load_csv, load_json, compare, human_text, csv_text
- 
- 
- @click.command()
-@@ -25,6 +25,9 @@ from . import load_csv, load_json, compare, human_text
+@@ -16,6 +16,11 @@ from . import load_csv, load_json, compare, human_text
  @click.option(
-     "--json", type=bool, default=False, help="Output changes as JSON", is_flag=True
+     "--key", type=str, default=None, help="Column to use as a unique ID for each row"
  )
 +@click.option(
-+    "--csv", "csv_output", is_flag=True, help="Output normalized changes as CSV"
++    "--key-case-insensitive",
++    is_flag=True,
++    help="Compare key values without regard to letter case",
 +)
  @click.option(
-     "--singular",
-     type=str,
-@@ -49,16 +52,21 @@ from . import load_csv, load_json, compare, human_text
+     "--format",
+     type=click.Choice(["csv", "tsv", "json"]),
+@@ -49,7 +54,7 @@ from . import load_csv, load_json, compare, human_text
      multiple=True,
      help="key: format string - define extra fields to display",
  )
 -def cli(previous, current, key, format, json, singular, plural, show_unchanged, extras):
-+def cli(previous, current, key, format, json, csv_output, singular, plural, show_unchanged, extras):
++def cli(previous, current, key, key_case_insensitive, format, json, singular, plural, show_unchanged, extras):
      "Diff two CSV or JSON files"
      dialect = {
          "csv": "excel",
-         "tsv": "excel-tab",
-     }
- 
--    if extras and json:
-+    if json and csv_output:
-+        raise click.UsageError(
-+            "Choose either JSON or CSV output",
-+            ctx=click.get_current_context(),
-+        )
-+    if extras and (json or csv_output):
-         raise click.UsageError(
--            "Extra fields are not supported in JSON output mode",
-+            "Extra fields are not supported in JSON or CSV output mode",
+@@ -62,18 +67,33 @@ def cli(previous, current, key, format, json, singular, plural, show_unchanged,
              ctx=click.get_current_context(),
          )
  
-@@ -76,6 +84,8 @@ def cli(previous, current, key, format, json, singular, plural, show_unchanged,
-     diff = compare(previous_data, current_data, show_unchanged)
++    if key_case_insensitive and not key:
++        raise click.UsageError(
++            "--key-case-insensitive requires --key",
++            ctx=click.get_current_context(),
++        )
++    key_fn = (lambda row: row[key].casefold()) if key_case_insensitive else None
++
+     def load(filename):
+         if format == "json":
+-            return load_json(open(filename), key=key)
++            return load_json(open(filename), key=key, key_fn=key_fn)
+         else:
+             return load_csv(
+-                open(filename, newline=""), key=key, dialect=dialect.get(format)
++                open(filename, newline=""),
++                key=key,
++                dialect=dialect.get(format),
++                key_fn=key_fn,
+             )
+ 
+     previous_data = load(previous)
+     current_data = load(current)
+ 
+-    diff = compare(previous_data, current_data, show_unchanged)
++    diff = compare(
++        previous_data,
++        current_data,
++        show_unchanged,
++        ignore_key_field=key if key_case_insensitive else None,
++    )
      if json:
          print(std_json.dumps(diff, indent=4))
-+    elif csv_output:
-+        print(csv_text(diff, key), end="")
      else:
-         print(
-             human_text(diff, key, singular, plural, current=current_data, extras=extras)
 diff --git a/tests/test_cli.py b/tests/test_cli.py
-index 12f4e12..2c68720 100644
+index 12f4e12..e0a2454 100644
 --- a/tests/test_cli.py
 +++ b/tests/test_cli.py
-@@ -111,6 +111,35 @@ def test_human_cli_json(tmpdir):
-     } == json.loads(result.output.strip())
+@@ -60,6 +60,44 @@ def test_human_cli(tmpdir):
+     )
  
  
-+def test_csv_output_normalizes_changes(tmpdir):
++def test_key_case_insensitive_cli(tmpdir):
 +    one = tmpdir / "one.csv"
-+    one.write("id,name,age\n1,Cleo,4\n2,Pancakes,2\n")
++    one.write("ID,Value\nkey1,value1\n")
 +    two = tmpdir / "two.csv"
-+    two.write("id,name,age\n1,Cleo,5\n3,Bailey,1\n")
-+    result = CliRunner().invoke(cli.cli, [str(one), str(two), "--key", "id", "--csv"])
++    two.write("ID,Value\nKey1,value11\n")
++    result = CliRunner().invoke(
++        cli.cli,
++        [str(one), str(two), "--key", "ID", "--key-case-insensitive", "--json"],
++    )
 +    assert result.exit_code == 0, result.output
-+    assert list(csv.reader(io.StringIO(result.output))) == [
-+        ["change", "key", "field", "previous", "current"],
-+        ["added", "3", "id", "", "3"],
-+        ["added", "3", "name", "", "Bailey"],
-+        ["added", "3", "age", "", "1"],
-+        ["removed", "2", "id", "2", ""],
-+        ["removed", "2", "name", "Pancakes", ""],
-+        ["removed", "2", "age", "2", ""],
-+        ["changed", "1", "age", "4", "5"],
++    assert json.loads(result.output)["changed"] == [
++        {"key": "key1", "changes": {"Value": ["value1", "value11"]}}
 +    ]
 +
 +
-+def test_csv_output_is_exclusive_with_json(tmpdir):
++def test_key_case_insensitive_ignores_case_only_key_changes(tmpdir):
++    one = tmpdir / "one.csv"
++    one.write("ID,Value\nkey1,value1\n")
++    two = tmpdir / "two.csv"
++    two.write("ID,Value\nKey1,value1\n")
++    result = CliRunner().invoke(
++        cli.cli,
++        [str(one), str(two), "--key", "ID", "--key-case-insensitive", "--json"],
++    )
++    assert result.exit_code == 0, result.output
++    assert json.loads(result.output)["changed"] == []
++
++
++def test_key_case_insensitive_requires_key(tmpdir):
 +    one = tmpdir / "one.csv"
 +    one.write(ONE)
 +    two = tmpdir / "two.csv"
 +    two.write(TWO)
-+    result = CliRunner().invoke(cli.cli, [str(one), str(two), "--json", "--csv"])
++    result = CliRunner().invoke(cli.cli, [str(one), str(two), "--key-case-insensitive"])
 +    assert result.exit_code == 2
-+    assert "Choose either JSON or CSV output" in result.output
++    assert "--key-case-insensitive requires --key" in result.output
 +
 +
- def test_tsv_files(tsv_files):
-     one, two = tsv_files
-     result = CliRunner().invoke(
+ def test_human_cli_alternative_names(tmpdir):
+     one = tmpdir / "one.csv"
+     one.write(ONE)
+diff --git a/tests/test_csv_diff.py b/tests/test_csv_diff.py
+index 0e3670f..7c8b2f3 100644
+--- a/tests/test_csv_diff.py
++++ b/tests/test_csv_diff.py
+@@ -65,6 +65,12 @@ def test_row_changed():
+     } == diff
+ 
+ 
++def test_load_csv_custom_key_function():
++    data = "id,value\nKey1,old\n"
++    rows = load_csv(io.StringIO(data), key_fn=lambda row: row["id"].casefold())
++    assert rows == {"key1": {"id": "Key1", "value": "old"}}
++
++
+ def test_row_added():
+     diff = compare(
+         load_csv(io.StringIO(THREE), key="id"), load_csv(io.StringIO(TWO), key="id")
